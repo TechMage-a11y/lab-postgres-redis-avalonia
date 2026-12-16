@@ -1175,6 +1175,317 @@ dotnet cake --target=Run    # инфраструктура + сборка + за
 
 ---
 
+## Дополнительное задание: unit-тесты с моками (xUnit + Moq)
+
+**Теория.** **Unit-тест** проверяет одну единицу кода — обычно отдельный метод или класс — изолированно от внешнего окружения. Тесты запускаются автоматически и не должны требовать поднятых PostgreSQL и Redis: зависимости, работающие с сетью или диском, заменяются **моками** (test doubles). Фреймворк **xUnit** предоставляет атрибуты `[Fact]` (одиночный тест) и `[Theory]` с `[InlineData]` (параметризованный тест), а также класс `Assert` с проверками `Assert.Equal`, `Assert.True`, `Assert.Single` и др. Тест принято строить по схеме **AAA**: Arrange (подготовка данных и настроек моков), Act (вызов тестируемого метода), Assert (проверка результата и взаимодействий).
+
+Библиотека **Moq** создаёт моки по интерфейсам: `new Mock<IProductRepository>()`, настройка вызова через `Setup(...).ReturnsAsync(...)`, проверка факта вызова через `Verify(..., Times.Once / Times.Never)`, сопоставление любых аргументов через `It.IsAny<T>()`. Чтобы класс `ProductService` можно было тестировать в изоляции, его зависимости описываются интерфейсами (`IProductRepository`, `IRedisCacheService`) — это проявление принципа инверсии зависимостей: сервис зависит от абстракций, а не от конкретных Npgsql/Redis-реализаций. Благодаря этому проверяется логика cache-aside: при попадании в кэш репозиторий не вызывается, при промахе данные читаются из репозитория и записываются в кэш, а операции изменения увеличивают версию кэша.
+
+**Действия.**
+
+1. Введите интерфейсы для зависимостей `ProductService`. Создайте `ProductCatalog/Services/IProductRepository.cs`:
+
+```csharp
+using ProductCatalog.Models;
+using System.Text.Json.Nodes;
+
+namespace ProductCatalog.Services;
+
+public interface IProductRepository
+{
+    Task<IReadOnlyList<Product>> GetByCategoryAsync(string? category, CancellationToken ct = default);
+    Task<IReadOnlyList<Product>> FindByAttributeAsync(string key, string value, CancellationToken ct = default);
+    Task<IReadOnlyList<Product>> FindByFilterAsync(JsonObject filter, CancellationToken ct = default);
+    Task<long> InsertAsync(string name, string category, decimal price, JsonObject attributes, CancellationToken ct = default);
+    Task UpdateAttributesAsync(long id, JsonObject attributes, CancellationToken ct = default);
+    Task DeleteAsync(long id, CancellationToken ct = default);
+    Task<IReadOnlyList<string>> GetCategoriesAsync(CancellationToken ct = default);
+}
+```
+
+и `ProductCatalog/Services/IRedisCacheService.cs`:
+
+```csharp
+namespace ProductCatalog.Services;
+
+public interface IRedisCacheService
+{
+    Task<T?> GetAsync<T>(string key);
+    Task SetAsync<T>(string key, T value, TimeSpan? expiry = null);
+    Task<long> GetVersionAsync();
+    Task<long> BumpVersionAsync();
+}
+```
+
+2. Укажите реализацию интерфейсов: `ProductRepository : IProductRepository`, `RedisCacheService : IRedisCacheService, IDisposable`, а в `ProductService` замените типы полей и параметров конструктора на `IProductRepository` и `IRedisCacheService`. В `App.axaml.cs` менять ничего не нужно: конкретные классы по-прежнему передаются в конструктор `ProductService`.
+
+3. В корне репозитория создайте тестовый проект и подключите пакеты:
+
+```powershell
+dotnet new xunit -n ProductCatalog.Tests -o ProductCatalog.Tests
+dotnet add ProductCatalog.Tests/ProductCatalog.Tests.csproj reference ProductCatalog/ProductCatalog.csproj
+dotnet add ProductCatalog.Tests/ProductCatalog.Tests.csproj package Moq
+```
+
+При использовании CPM (см. раздел выше) версии `Microsoft.NET.Test.Sdk`, `xunit`, `xunit.runner.visualstudio` и `Moq` добавьте в `Directory.Packages.props`, а в тестовом `.csproj` оставьте `PackageReference` без атрибута `Version`.
+
+4. Создайте `ProductCatalog.Tests/ProductServiceTests.cs`:
+
+```csharp
+using Moq;
+using ProductCatalog.Models;
+using ProductCatalog.Services;
+using System.Text.Json.Nodes;
+using Xunit;
+
+namespace ProductCatalog.Tests;
+
+public class ProductServiceTests
+{
+    private readonly Mock<IProductRepository> _repository = new();
+    private readonly Mock<IRedisCacheService> _cache = new();
+    private readonly ProductService _service;
+
+    public ProductServiceTests()
+    {
+        _service = new ProductService(_repository.Object, _cache.Object);
+    }
+
+    [Fact]
+    public async Task GetProductsAsync_CacheHit_ReturnsCachedItemsWithoutRepositoryCall()
+    {
+        var category = "Электроника";
+        var cached = new List<Product>
+        {
+            new()
+            {
+                Id = 1,
+                Name = "Ноутбук",
+                Category = category,
+                Price = 89990m,
+                Attributes = new JsonObject { ["ram_gb"] = 16 }
+            }
+        };
+        _cache.Setup(c => c.GetVersionAsync()).ReturnsAsync(3);
+        _cache.Setup(c => c.GetAsync<List<Product>>("lab:products:v3:category:Электроника"))
+              .ReturnsAsync(cached);
+
+        var (items, fromCache) = await _service.GetProductsAsync(category);
+
+        Assert.True(fromCache);
+        Assert.Single(items);
+        Assert.Equal("Ноутбук", items[0].Name);
+        _repository.Verify(
+            r => r.GetByCategoryAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Fact]
+    public async Task GetProductsAsync_CacheMiss_LoadsFromRepositoryAndStoresInCache()
+    {
+        var category = "Одежда";
+        var dbItems = new List<Product>
+        {
+            new() { Id = 2, Name = "Кроссовки", Category = category, Price = 6490m }
+        };
+        _cache.Setup(c => c.GetVersionAsync()).ReturnsAsync(0);
+        _cache.Setup(c => c.GetAsync<List<Product>>(It.IsAny<string>()))
+              .ReturnsAsync((List<Product>?)null);
+        _cache.Setup(c => c.SetAsync(It.IsAny<string>(), It.IsAny<List<Product>>(), It.IsAny<TimeSpan?>()))
+              .Returns(Task.CompletedTask);
+        _repository.Setup(r => r.GetByCategoryAsync(category, It.IsAny<CancellationToken>()))
+                   .ReturnsAsync(dbItems);
+
+        var (items, fromCache) = await _service.GetProductsAsync(category);
+
+        Assert.False(fromCache);
+        Assert.Single(items);
+        Assert.Equal("Кроссовки", items[0].Name);
+        _cache.Verify(
+            c => c.SetAsync("lab:products:v0:category:Одежда", It.IsAny<List<Product>>(), It.IsAny<TimeSpan?>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task AddAsync_InsertsProductAndInvalidatesCacheVersion()
+    {
+        var attributes = new JsonObject { ["color"] = "чёрный" };
+        _repository.Setup(r => r.InsertAsync("Футболка", "Одежда", 1990m, attributes, It.IsAny<CancellationToken>()))
+                   .ReturnsAsync(10);
+
+        await _service.AddAsync("Футболка", "Одежда", 1990m, attributes);
+
+        _repository.Verify(
+            r => r.InsertAsync("Футболка", "Одежда", 1990m, attributes, It.IsAny<CancellationToken>()),
+            Times.Once);
+        _cache.Verify(c => c.BumpVersionAsync(), Times.Once);
+    }
+
+    [Fact]
+    public async Task DeleteAsync_DeletesProductAndInvalidatesCacheVersion()
+    {
+        await _service.DeleteAsync(42);
+
+        _repository.Verify(r => r.DeleteAsync(42, It.IsAny<CancellationToken>()), Times.Once);
+        _cache.Verify(c => c.BumpVersionAsync(), Times.Once);
+    }
+}
+```
+
+5. Запустите тесты (поднятые контейнеры PostgreSQL и Redis не требуются):
+
+```powershell
+dotnet test
+```
+
+---
+
+## Дополнительное задание: интеграционные тесты (xUnit + Testcontainers)
+
+**Теория.** **Unit-тесты** проверяют класс изолированно, с моками вместо внешних зависимостей, но не проверяют реальные SQL-запросы к PostgreSQL, операторы JSONB и работу с Redis. **Интеграционный тест** проверяет взаимодействие нескольких компонентов приложения (репозиторий и сервис) с настоящими PostgreSQL и Redis. Чтобы тесты были воспроизводимыми и не зависели от заранее поднятой инфраструктуры, используется **Testcontainers for .NET**: библиотека запускает Docker-контейнеры прямо из тестового кода на время выполнения тестов, ждёт готовности сервисов и удаляет контейнеры после завершения. Пакеты `Testcontainers.PostgreSql` и `Testcontainers.Redis` предоставляют билдеры `PostgreSqlBuilder` и `RedisBuilder`; методы `StartAsync()`/`DisposeAsync()` управляют жизненным циклом контейнеров, а `GetConnectionString()` возвращает строку подключения (для PostgreSQL — `Host=...;Port=...;...`, для Redis — `host:port`). В xUnit общий ресурс для класса тестов создаётся через **fixture**: класс с `IClassFixture<T>` получает экземпляр фикстуры в конструкторе, а фикстура реализует `IAsyncLifetime` (`InitializeAsync`/`DisposeAsync`), чтобы асинхронно запустить и остановить контейнеры. Требуется запущенный Docker (Docker Desktop или Docker Engine); при первом запуске Testcontainers скачает образы `postgres:16` и `redis:7`.
+
+**Действия.**
+
+1. Подключите пакеты Testcontainers в тестовый проект `ProductCatalog.Tests`:
+
+```powershell
+dotnet add ProductCatalog.Tests/ProductCatalog.Tests.csproj package Testcontainers.PostgreSql
+dotnet add ProductCatalog.Tests/ProductCatalog.Tests.csproj package Testcontainers.Redis
+```
+
+При использовании CPM (см. раздел выше) добавьте `PackageVersion` для `Testcontainers.PostgreSql` и `Testcontainers.Redis` в `Directory.Packages.props`, а в `.csproj` оставьте `PackageReference` без атрибута `Version`.
+
+2. Чтобы тесты могли выполнить `init.sql` в контейнере, добавьте файл в выходной каталог тестового проекта. В `ProductCatalog.Tests/ProductCatalog.Tests.csproj`:
+
+```xml
+<ItemGroup>
+  <None Include="..\init.sql" CopyToOutputDirectory="PreserveNewest" Link="init.sql" />
+</ItemGroup>
+```
+
+3. Создайте `ProductCatalog.Tests/InfrastructureFixture.cs`:
+
+```csharp
+using Npgsql;
+using Testcontainers.PostgreSql;
+using Testcontainers.Redis;
+using Xunit;
+
+namespace ProductCatalog.Tests;
+
+public sealed class InfrastructureFixture : IAsyncLifetime
+{
+    public PostgreSqlContainer Postgres { get; } = new PostgreSqlBuilder()
+        .WithImage("postgres:16")
+        .WithDatabase("labdb")
+        .WithUsername("labuser")
+        .WithPassword("labpassword")
+        .Build();
+
+    public RedisContainer Redis { get; } = new RedisBuilder()
+        .WithImage("redis:7")
+        .Build();
+
+    public string PostgresConnectionString => Postgres.GetConnectionString();
+    public string RedisConnectionString => Redis.GetConnectionString();
+
+    public async Task InitializeAsync()
+    {
+        await Postgres.StartAsync();
+        await Redis.StartAsync();
+
+        var initSql = await File.ReadAllTextAsync(
+            Path.Combine(AppContext.BaseDirectory, "init.sql"));
+
+        await using var connection = new NpgsqlConnection(PostgresConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(initSql, connection);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    public async Task DisposeAsync()
+    {
+        await Redis.DisposeAsync();
+        await Postgres.DisposeAsync();
+    }
+}
+```
+
+> В xUnit v3 методы интерфейса `IAsyncLifetime` возвращают `ValueTask` — в этом случае замените `Task` на `ValueTask` в сигнатурах `InitializeAsync` и `DisposeAsync`.
+
+4. Создайте `ProductCatalog.Tests/ProductIntegrationTests.cs`:
+
+```csharp
+using Npgsql;
+using ProductCatalog.Services;
+using System.Text.Json.Nodes;
+using Xunit;
+
+namespace ProductCatalog.Tests;
+
+public sealed class ProductIntegrationTests : IClassFixture<InfrastructureFixture>, IDisposable
+{
+    private readonly NpgsqlDataSource _dataSource;
+    private readonly RedisCacheService _cache;
+    private readonly ProductService _service;
+
+    public ProductIntegrationTests(InfrastructureFixture infra)
+    {
+        _dataSource = new NpgsqlDataSourceBuilder(infra.PostgresConnectionString).Build();
+        _cache = new RedisCacheService(infra.RedisConnectionString);
+        _service = new ProductService(new ProductRepository(_dataSource), _cache);
+    }
+
+    [Fact]
+    public async Task GetProductsAsync_FirstCallLoadsFromDatabase_SecondCallComesFromCache()
+    {
+        var (first, firstFromCache) = await _service.GetProductsAsync("Электроника");
+        var (second, secondFromCache) = await _service.GetProductsAsync("Электроника");
+
+        Assert.False(firstFromCache);
+        Assert.True(secondFromCache);
+        Assert.Equal(first.Count, second.Count);
+        Assert.Contains(first, p => p.Name == "Ноутбук ProBook 15");
+    }
+
+    [Fact]
+    public async Task AddProduct_WithDynamicJsonAttributes_IsFoundByAttributeAndInvalidatesCache()
+    {
+        var attributes = new JsonObject
+        {
+            ["screen"] = "6.5",
+            ["ram_gb"] = 8,
+            ["nfc"] = true
+        };
+
+        await _service.AddAsync("Смартфон X", "Электроника", 45990m, attributes);
+
+        var found = await _service.FindByAttributeAsync("ram_gb", "8");
+        var smartphone = Assert.Single(found, p => p.Name == "Смартфон X");
+        Assert.Equal(45990m, smartphone.Price);
+        Assert.True(smartphone.Attributes["nfc"]!.GetValue<bool>());
+
+        var (items, fromCache) = await _service.GetProductsAsync("Электроника");
+        Assert.False(fromCache);
+        Assert.Contains(items, p => p.Name == "Смартфон X");
+    }
+
+    public void Dispose()
+    {
+        _cache.Dispose();
+        _dataSource.Dispose();
+    }
+}
+```
+
+5. Запустите тесты (нужен запущенный Docker; контейнеры PostgreSQL и Redis из `docker-compose.yml` не используются — Testcontainers поднимает собственные):
+
+```powershell
+dotnet test
+```
+
+---
+
 ## Вопросы для самоконтроля
 
 1. Чем `jsonb` отличается от `json` и почему для индексируемых атрибутов выбирают `jsonb`?
@@ -1184,6 +1495,8 @@ dotnet cake --target=Run    # инфраструктура + сборка + за
 5. Зачем `ConnectionMultiplexer` создаётся один раз на приложение?
 6. Какие задачи решают `ObservableObject`, `ObservableCollection` и `[RelayCommand]` в MVVM?
 7. Когда атрибут стоит вынести из `JSONB` в отдельный столбец?
+8. Зачем зависимости `ProductService` вынесены в интерфейсы и что проверяет `Verify` в Moq?
+9. Чем интеграционный тест отличается от unit-теста и какие задачи решает Testcontainers?
 
 ---
 
@@ -1194,3 +1507,5 @@ dotnet cake --target=Run    # инфраструктура + сборка + за
 - Реализовать фильтрацию через `FindByFilterAsync` с несколькими парами ключ–значение (оператор `@>`).
 - Вынести строки подключения в файл конфигурации `appsettings.json`.
 - Добавить в таблицу журнал изменений с JSONB-снимком атрибутов до и после изменения.
+- Покрыть слой сервисов unit-тестами на xUnit с моками (Moq) без реальных PostgreSQL и Redis (см. раздел «Дополнительное задание: unit-тесты с моками (xUnit + Moq)»).
+- Покрыть взаимодействие с реальными PostgreSQL и Redis интеграционными тестами на xUnit + Testcontainers (см. раздел «Дополнительное задание: интеграционные тесты (xUnit + Testcontainers)»).
