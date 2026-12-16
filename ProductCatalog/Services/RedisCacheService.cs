@@ -29,8 +29,11 @@ public sealed class RedisCacheService : IDisposable
     public Task SetAsync<T>(string key, T value, TimeSpan? expiry = null)
     {
         var json = JsonSerializer.Serialize(value, JsonOptions);
-        return _database.StringSetAsync(key, json, expiry);
+        return expiry is { } ttl
+            ? _database.StringSetAsync(key, json, ttl)
+            : _database.StringSetAsync(key, json);
     }
+
 
     public async Task<long> GetVersionAsync()
     {
